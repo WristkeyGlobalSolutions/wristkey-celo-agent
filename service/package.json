@@ -1,0 +1,16 @@
+{
+  "name": "wristkey-celo-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "WristKey scoped-delegation agent infrastructure on Celo (Prezenti Frontier leg).",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "deploy": "tsx src/deployHub.ts",
+    "delegate": "tsx src/delegate.ts",
+    "pay": "tsx src/pay.ts",
+    "register8004": "tsx src/register8004.ts",
+    "status": "tsx src/status.ts",
+    "demo": "tsx src/runDemo.ts"
+  }
+}
