@@ -14,7 +14,9 @@ import { formatEther, parseEther } from 'viem';
 import {
   CELOSCAN_ADDRESS,
   CELOSCAN_TX,
+  CHAIN_ID,
   DELEGATION_MANAGER,
+  ERC8004_IDENTITY_REGISTRY,
   LIMITED_CALLS_ENFORCER,
   NATIVE_TRANSFER_ENFORCER,
   getPublicClient,
@@ -31,6 +33,8 @@ async function main() {
   const publicClient = getPublicClient(rpcUrl);
   const walletClient = getWalletClient(deployer.privateKey, rpcUrl);
 
+  const chainId = await publicClient.getChainId();
+  if (chainId !== CHAIN_ID) throw new Error(`RPC chain ${chainId} != Celo ${CHAIN_ID}. Refusing.`);
   const balance = await publicClient.getBalance({ address: deployer.address });
   console.log(`deployer : ${deployer.address}`);
   console.log(`balance  : ${formatEther(balance)} CELO`);
@@ -59,7 +63,7 @@ async function main() {
   const hash = await walletClient.deployContract({
     abi,
     bytecode,
-    args: [DELEGATION_MANAGER, NATIVE_TRANSFER_ENFORCER, LIMITED_CALLS_ENFORCER],
+    args: [DELEGATION_MANAGER, NATIVE_TRANSFER_ENFORCER, LIMITED_CALLS_ENFORCER, ERC8004_IDENTITY_REGISTRY],
   });
   console.log(`deploy tx: ${CELOSCAN_TX}${hash}`);
   const receipt = await publicClient.waitForTransactionReceipt({ hash });

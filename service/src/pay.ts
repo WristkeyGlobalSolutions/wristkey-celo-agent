@@ -80,7 +80,29 @@ async function main() {
   }>('leash.json');
   if (!leash) throw new Error('No leash.json. Run delegate first.');
 
+  // Validate local leash/delegation before trusting them (FYEO info):
+  // fields, formats, expiry, and that the signed delegation names this
+  // agent as delegate and this account as delegator.
+  if (!/^0x[0-9a-fA-F]{64}$/.test(leash.delegationHash)) throw new Error('leash.json delegationHash malformed. Refusing.');
+  if (!(Number(leash.capCelo) > 0) || !(leash.maxCalls > 0) || !(leash.hours > 0)) {
+    throw new Error('leash.json terms invalid. Refusing.');
+  }
+  const expirySec = Math.floor(new Date(leash.createdAt).getTime() / 1000) + leash.hours * 3600;
+  if (!Number.isFinite(expirySec) || expirySec <= Math.floor(Date.now() / 1000)) {
+    throw new Error('Leash expired per leash.json. Refusing.');
+  }
+  const signedAny = signed as unknown as { delegate?: string; delegator?: string };
+  if (signedAny.delegate?.toLowerCase() !== agent.address.toLowerCase()) {
+    throw new Error('delegation.json delegate != agent key. Refusing.');
+  }
+  if (signedAny.delegator?.toLowerCase() !== delegatorAccount.toLowerCase()) {
+    throw new Error('delegation.json delegator != state delegatorAccount. Refusing.');
+  }
   const publicClient = getPublicClient(rpcUrl);
+  const rpcChainId = await publicClient.getChainId();
+  if (rpcChainId !== CHAIN_ID) {
+    throw new Error(`RPC chain ${rpcChainId} != Celo ${CHAIN_ID}. Refusing unvalidated RPC_URL.`);
+  }
   const agentWallet = getWalletClient(agent.privateKey, rpcUrl);
   const { abi: hubAbi } = loadHubArtifact();
   const env = smartAccountEnvironment();

@@ -10,6 +10,10 @@ interface INativeTokenTransferAmountEnforcer {
         returns (uint256);
 }
 
+interface IERC8004IdentityRegistry {
+    function ownerOf(uint256 agentId) external view returns (address);
+}
+
 interface ILimitedCallsEnforcer {
     function callCounts(address delegationManager, bytes32 delegationHash)
         external
@@ -51,9 +55,13 @@ interface ILimitedCallsEnforcer {
 ///      expiry, revocation; signing on-device; WGS never takes custody),
 ///      built as agent-economy infrastructure for the Prezenti Frontier pool.
 contract WristKeyAgentHub {
-    address public immutable delegationManager;
-    address public immutable nativeTransferEnforcer;
-    address public immutable limitedCallsEnforcer;
+    // Mutable (owner-rotatable) so a compromised/migrated enforcer or
+    // DelegationManager does not brick the registry (FYEO info finding).
+    address public delegationManager;
+    address public nativeTransferEnforcer;
+    address public limitedCallsEnforcer;
+    address public immutable erc8004Registry; // address(0) disables agentId linking
+    address public owner;
 
     struct DelegationRecord {
         address delegatorAccount; // DeleGator smart account (ERC-4337)
@@ -66,11 +74,15 @@ contract WristKeyAgentHub {
         uint256 callsUsed; // redemptions attested through this hub
         uint256 agentId; // ERC-8004 agent id (0 until registered)
         bytes32 delegationHash; // EIP-712 hash of the signed leash
+        address delegatorOwner; // optional EOA set BY the delegator account
         bool revoked;
     }
 
     /// @notice delegatorAccount => agent => record
     mapping(address => mapping(address => DelegationRecord)) private _records;
+    /// @notice delegationHash => pair key; one record per redeemed leash,
+    ///         so a single redemption cannot spam/squat unlimited records.
+    mapping(bytes32 => bytes32) private _hashPair;
 
     event DelegationRegistered(
         address indexed delegatorAccount,
@@ -92,6 +104,11 @@ contract WristKeyAgentHub {
         uint256 callsUsed
     );
     event DelegationRevoked(address indexed delegatorAccount, address indexed agent);
+    event DelegationUnrevoked(address indexed delegatorAccount, address indexed agent);
+    event DelegatorOwnerSet(address indexed delegatorAccount, address indexed agent, address delegatorOwner);
+    event AgentRotated(address indexed delegatorAccount, address indexed oldAgent, address indexed newAgent);
+    event ProofAddressesUpdated(address delegationManager, address nativeTransferEnforcer, address limitedCallsEnforcer);
+    event OwnershipTransferred(address indexed oldOwner, address indexed newOwner);
     event AgentIdLinked(
         address indexed delegatorAccount,
         address indexed agent,
@@ -108,15 +125,64 @@ contract WristKeyAgentHub {
     error CallBudgetExceeded();
     error TokenMismatch();
     error AlreadyRegistered();
+    error ZeroAddress();
+    error InvalidTerms();
+    error HashAlreadyUsed();
+    error AgentIdNotOwned();
+    error NotOwner();
+    error NotDelegator();
+    error ProofBelowAttestation();
 
     constructor(
         address delegationManager_,
         address nativeTransferEnforcer_,
-        address limitedCallsEnforcer_
+        address limitedCallsEnforcer_,
+        address erc8004Registry_
     ) {
+        if (delegationManager_ == address(0) || nativeTransferEnforcer_ == address(0)
+            || limitedCallsEnforcer_ == address(0)) revert ZeroAddress();
         delegationManager = delegationManager_;
         nativeTransferEnforcer = nativeTransferEnforcer_;
         limitedCallsEnforcer = limitedCallsEnforcer_;
+        erc8004Registry = erc8004Registry_;
+        owner = msg.sender;
+    }
+
+    modifier onlyOwner() {
+        if (msg.sender != owner) revert NotOwner();
+        _;
+    }
+
+    function transferOwnership(address newOwner) external onlyOwner {
+        if (newOwner == address(0)) revert ZeroAddress();
+        emit OwnershipTransferred(owner, newOwner);
+        owner = newOwner;
+    }
+
+    /// @notice Rotate proof addresses if enforcers/manager migrate.
+    function setProofAddresses(
+        address delegationManager_,
+        address nativeTransferEnforcer_,
+        address limitedCallsEnforcer_
+    ) external onlyOwner {
+        if (delegationManager_ == address(0) || nativeTransferEnforcer_ == address(0)
+            || limitedCallsEnforcer_ == address(0)) revert ZeroAddress();
+        delegationManager = delegationManager_;
+        nativeTransferEnforcer = nativeTransferEnforcer_;
+        limitedCallsEnforcer = limitedCallsEnforcer_;
+        emit ProofAddressesUpdated(delegationManager_, nativeTransferEnforcer_, limitedCallsEnforcer_);
+    }
+
+    function _verifyAgentId(address agent, uint256 agentId) internal view {
+        if (agentId == 0) return;
+        if (erc8004Registry == address(0)) revert AgentIdNotOwned();
+        if (IERC8004IdentityRegistry(erc8004Registry).ownerOf(agentId) != agent) {
+            revert AgentIdNotOwned();
+        }
+    }
+
+    function _isExpired(DelegationRecord storage r) internal view returns (bool) {
+        return r.expiry != 0 && block.timestamp >= r.expiry;
     }
 
     /// @notice Register a delegation grant. Callable by anyone, but only
@@ -136,36 +202,47 @@ contract WristKeyAgentHub {
         uint256 agentId,
         bytes32 delegationHash
     ) external {
-        if (_records[delegatorAccount][agent].delegatorAccount != address(0)) {
+        // Only the agent itself may register its record: no third-party
+        // squatting of (delegator, agent) slots.
+        if (msg.sender != agent) revert OnlyRecordedAgent();
+        if (delegatorAccount == address(0) || agent == address(0)) revert ZeroAddress();
+        if (cap == 0 || maxCalls == 0 || delegationHash == bytes32(0)) revert InvalidTerms();
+        if (expiry != 0 && expiry <= block.timestamp) revert InvalidTerms();
+        DelegationRecord storage existing = _records[delegatorAccount][agent];
+        bool replacing = existing.delegatorAccount != address(0);
+        if (replacing && !existing.revoked && !_isExpired(existing)) {
             revert AlreadyRegistered();
         }
+        // One record per redeemed leash hash, ever, for a given pair.
+        bytes32 pairKey = keccak256(abi.encode(delegatorAccount, agent));
+        bytes32 usedBy = _hashPair[delegationHash];
+        if (usedBy != bytes32(0) && usedBy != pairKey) revert HashAlreadyUsed();
         uint256 spent = INativeTokenTransferAmountEnforcer(nativeTransferEnforcer)
             .spentMap(delegationManager, delegationHash);
         uint256 calls = ILimitedCallsEnforcer(limitedCallsEnforcer)
             .callCounts(delegationManager, delegationHash);
         if (spent == 0 && calls == 0) revert DelegationNotRedeemed();
-        _records[delegatorAccount][agent] = DelegationRecord({
-            delegatorAccount: delegatorAccount,
-            agent: agent,
-            token: token,
-            cap: cap,
-            spent: 0,
-            expiry: expiry,
-            maxCalls: maxCalls,
-            callsUsed: 0,
-            agentId: agentId,
-            delegationHash: delegationHash,
-            revoked: false
-        });
+        // Claimed terms must not contradict enforcer proof.
+        if (token == address(0) && spent > cap) revert InvalidTerms();
+        if (calls > maxCalls) revert InvalidTerms();
+        _verifyAgentId(agent, agentId);
+        DelegationRecord storage r = _records[delegatorAccount][agent];
+        address keepOwner = replacing ? r.delegatorOwner : address(0);
+        r.delegatorAccount = delegatorAccount;
+        r.agent = agent;
+        r.token = token;
+        r.cap = cap;
+        r.spent = 0;
+        r.expiry = expiry;
+        r.maxCalls = maxCalls;
+        r.callsUsed = 0;
+        r.agentId = agentId;
+        r.delegationHash = delegationHash;
+        r.delegatorOwner = keepOwner;
+        r.revoked = false;
+        _hashPair[delegationHash] = pairKey;
         emit DelegationRegistered(
-            delegatorAccount,
-            agent,
-            token,
-            cap,
-            expiry,
-            maxCalls,
-            agentId,
-            delegationHash
+            delegatorAccount, agent, token, cap, expiry, maxCalls, agentId, delegationHash
         );
     }
 
@@ -183,13 +260,21 @@ contract WristKeyAgentHub {
         DelegationRecord storage record = _records[delegatorAccount][msg.sender];
         if (record.delegatorAccount == address(0)) revert NoSuchDelegation();
         if (record.revoked) revert AlreadyRevoked();
-        if (record.expiry != 0 && block.timestamp > record.expiry) {
-            revert DelegationExpired();
-        }
+        if (_isExpired(record)) revert DelegationExpired();
         if (record.token != token) revert TokenMismatch();
         if (record.spent + amount > record.cap) revert CapExceeded();
         if (record.callsUsed + 1 > record.maxCalls) revert CallBudgetExceeded();
 
+        // Cross-check attestation against enforcer proof: the hub never
+        // attests more spend/calls than the DelegationManager recorded.
+        uint256 proofCalls = ILimitedCallsEnforcer(limitedCallsEnforcer)
+            .callCounts(delegationManager, record.delegationHash);
+        if (proofCalls < record.callsUsed + 1) revert ProofBelowAttestation();
+        if (token == address(0)) {
+            uint256 proofSpent = INativeTokenTransferAmountEnforcer(nativeTransferEnforcer)
+                .spentMap(delegationManager, record.delegationHash);
+            if (proofSpent < record.spent + amount) revert ProofBelowAttestation();
+        }
         record.spent += amount;
         record.callsUsed += 1;
         emit PaymentRecorded(
@@ -203,25 +288,73 @@ contract WristKeyAgentHub {
         );
     }
 
-    /// @notice Revoke a delegation record. The delegator account or the
-    ///         recorded agent. (On-chain enforcement is revocation of the
-    ///         leash itself via the DelegationManager; this marks the
-    ///         registry record revoked.)
+    /// @notice Revoke a delegation record. Delegator account, its owner
+    ///         EOA (set by the delegator itself), or the recorded agent.
+    ///         Revocation is NOT terminal: the delegator/owner can unrevoke,
+    ///         and a revoked/expired record can be re-registered.
     function revokeDelegation(address delegatorAccount, address agent) external {
-        if (msg.sender != delegatorAccount && msg.sender != agent) {
-            revert NotDelegatorOrAgent();
-        }
         DelegationRecord storage record = _records[delegatorAccount][agent];
         if (record.delegatorAccount == address(0)) revert NoSuchDelegation();
+        if (msg.sender != delegatorAccount && msg.sender != agent
+            && msg.sender != record.delegatorOwner) {
+            revert NotDelegatorOrAgent();
+        }
+        if (record.revoked) revert AlreadyRevoked();
         record.revoked = true;
         emit DelegationRevoked(delegatorAccount, agent);
     }
 
-    /// @notice Link (or update) the ERC-8004 agent id for a delegation.
-    ///         Called by the recorded agent for its own record.
+    /// @notice Undo an agent-initiated revocation. Delegator/owner only.
+    function unrevokeDelegation(address delegatorAccount, address agent) external {
+        DelegationRecord storage record = _records[delegatorAccount][agent];
+        if (record.delegatorAccount == address(0)) revert NoSuchDelegation();
+        if (msg.sender != delegatorAccount && msg.sender != record.delegatorOwner) {
+            revert NotDelegator();
+        }
+        record.revoked = false;
+        emit DelegationUnrevoked(delegatorAccount, agent);
+    }
+
+    /// @notice Delegator account names its owner EOA, which can then
+    ///         revoke/unrevoke/rotate without a smart-account call.
+    function setDelegatorOwner(address agent, address delegatorOwner) external {
+        DelegationRecord storage record = _records[msg.sender][agent];
+        if (record.delegatorAccount == address(0)) revert NoSuchDelegation();
+        record.delegatorOwner = delegatorOwner;
+        emit DelegatorOwnerSet(msg.sender, agent, delegatorOwner);
+    }
+
+    /// @notice Rotate to a fresh agent key (e.g. leaked key). Delegator/
+    ///         owner only; record, terms and hash move to the new agent.
+    function rotateAgent(address delegatorAccount, address oldAgent, address newAgent) external {
+        if (newAgent == address(0)) revert ZeroAddress();
+        DelegationRecord storage record = _records[delegatorAccount][oldAgent];
+        if (record.delegatorAccount == address(0)) revert NoSuchDelegation();
+        if (msg.sender != delegatorAccount && msg.sender != record.delegatorOwner) {
+            revert NotDelegator();
+        }
+        if (_records[delegatorAccount][newAgent].delegatorAccount != address(0)) {
+            revert AlreadyRegistered();
+        }
+        DelegationRecord memory moved = record;
+        moved.agent = newAgent;
+        moved.agentId = 0; // identity must be re-verified for the new key
+        delete _records[delegatorAccount][oldAgent];
+        _records[delegatorAccount][newAgent] = moved;
+        _hashPair[moved.delegationHash] =
+            keccak256(abi.encode(delegatorAccount, newAgent));
+        emit AgentRotated(delegatorAccount, oldAgent, newAgent);
+    }
+
+    /// @notice Link the ERC-8004 agent id. Agent only, active records
+    ///         only, and ownership is verified against the registry.
     function linkAgentId(address delegatorAccount, uint256 agentId) external {
         DelegationRecord storage record = _records[delegatorAccount][msg.sender];
         if (record.delegatorAccount == address(0)) revert NoSuchDelegation();
+        if (record.revoked) revert AlreadyRevoked();
+        if (_isExpired(record)) revert DelegationExpired();
+        if (agentId == 0) revert InvalidTerms();
+        _verifyAgentId(msg.sender, agentId);
         record.agentId = agentId;
         emit AgentIdLinked(delegatorAccount, msg.sender, agentId);
     }
@@ -240,7 +373,7 @@ contract WristKeyAgentHub {
         DelegationRecord storage record = _records[delegatorAccount][agent];
         if (record.delegatorAccount == address(0)) return false;
         if (record.revoked) return false;
-        if (record.expiry != 0 && block.timestamp > record.expiry) return false;
+        if (_isExpired(record)) return false;
         if (record.spent >= record.cap) return false;
         if (record.callsUsed >= record.maxCalls) return false;
         return true;

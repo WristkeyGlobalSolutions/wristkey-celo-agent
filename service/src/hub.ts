@@ -41,28 +41,30 @@ export function loadState(): DeploymentState {
 }
 
 export function saveState(patch: Partial<DeploymentState>): DeploymentState {
-  mkdirSync(STATE_DIR, { recursive: true });
+  mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   const next = { ...loadState(), ...patch };
   writeFileSync(
     join(STATE_DIR, 'celo-leg-state.json'),
     JSON.stringify(next, null, 2) + '\n',
+    { mode: 0o600 },
   );
   return next;
 }
 
 export function appendActivity(entry: Record<string, unknown>): void {
-  mkdirSync(STATE_DIR, { recursive: true });
+  mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   const path = join(STATE_DIR, 'activity-log.json');
   const log: unknown[] = existsSync(path)
     ? (JSON.parse(readFileSync(path, 'utf8')) as unknown[])
     : [];
   log.push({ at: new Date().toISOString(), ...entry });
-  writeFileSync(path, JSON.stringify(log, null, 2) + '\n');
+  writeFileSync(path, JSON.stringify(log, null, 2) + '\n', { mode: 0o600 });
 }
 
 export function writeJson(name: string, value: unknown): void {
-  mkdirSync(STATE_DIR, { recursive: true });
-  writeFileSync(join(STATE_DIR, name), JSON.stringify(value, null, 2) + '\n');
+  mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+  // delegation.json is a signed bearer credential: owner-only perms.
+  writeFileSync(join(STATE_DIR, name), JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
 }
 
 export function readJson<T>(name: string): T | null {
